@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-21)
 
 First version: items upserted by channel + site + key, `/v1/items`, `/v1/sync` (closes what a source no longer
 reports), `/v1/runs` (failed run opens, success closes, missed runs from `runs.expected`); Atom, RSS, JSON and an
