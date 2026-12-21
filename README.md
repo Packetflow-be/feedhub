@@ -2,7 +2,7 @@
 
 The place where things come in, for NetBox. Two lanes, each on or off:
 
-- **Mirror lane:** public advisory data (CSAF feeds, CISA KEV, EPSS, vendor RSS, GitHub/Ubuntu/OSV lookups) kept
+- **Mirror lane:** public advisory data (CSAF feeds, CISA KEV, EPSS, vendor RSS, GitHub/Ubuntu/OSV/CVE lookups) kept
   and relayed **exactly as published**. NetBox ([netbox-patchmap](https://github.com/Packetflow-be/netbox-patchmap))
   reads every advisory source through it, so NetBox itself needs no internet access, and a site without internet
   is fed by signed bundles.
@@ -15,7 +15,7 @@ in NetBox.
 ```
  internet                                   sites (timers, cron, Ansible, make patch)
  WID, KEV, EPSS, vendor RSS,                         │ POST /v1/runs, /v1/items, /v1/sync
- GitHub, Ubuntu, OSV                                 ▼
+ GitHub, Ubuntu, OSV, CVE                            ▼
         │                  ┌──────────────────── feedhub ────────────────────┐
         └─────────────────►│ mirror lane (public data)  │ events lane (site) │
                            └───────────┬────────────────┴─────────┬─────────┘
@@ -45,10 +45,10 @@ is not an open proxy. Anything else is a 404.
 | `epss` FIRST EPSS bulk file | `epss` | every day; loaded so that `api.first.org/data/v1/epss?cve=…` is answered from it |
 | vendor feeds (`extra_sources`, e.g. Fortinet PSIRT) | `rss` | every hour; the JSON (CSAF) documents they link fetched ahead |
 
-Everything else on an allowed host (`api.github.com`, `ubuntu.com`, `api.osv.dev`, documents) is fetched on demand
-and kept (`lookup_ttl` 12 h, a 404 too); feedhub refreshes what is still asked for in the background and drops
-what nobody asked for in `keep_days` (30). A source is always served from the copy; when it can't be refreshed,
-`/v1/sources` and `/healthz` say why and the copy keeps being served. An origin that is down and an object that
+Everything else on an allowed host (`api.github.com`, `ubuntu.com`, `api.osv.dev`, `cveawg.mitre.org`, documents) is
+fetched on demand and kept (`lookup_ttl` 12 h, a 404 too); feedhub refreshes what is still asked for in the
+background and drops what nobody asked for in `keep_days` (30). A source is always served from the copy; when it can't
+be refreshed, `/v1/sources` and `/healthz` say why and the copy keeps being served. An origin that is down and an object that
 was fetched before: the old copy is served with `X-Feedhub-Stale: 1`.
 
 Sizes, measured 2026-12-21 from a cold start: 4 sources + 4,399 prefetched CSAF documents = 26 MB on disk, 431,519
@@ -176,6 +176,7 @@ advice:
 | FIRST EPSS | free to use; FIRST asks for attribution | yes, with attribution on the index page |
 | GitHub Advisory Database | CC-BY 4.0 (attribution) | yes, with attribution |
 | CERT-Bund WID CSAF | TLP:CLEAR (no limit on sharing); BSI's terms of use not checked | check first |
+| CVE records (`cveawg.mitre.org`) | [CVE terms of use](https://www.cve.org/Legal/TermsOfUse): free to reproduce and distribute, provided MITRE's copyright designation and that licence go with every copy | yes, with that notice next to the mirror |
 | OSV, Ubuntu CVE tracker | per-source licences, not checked | check first |
 | Vendor feeds (Fortinet PSIRT, …) | vendor copyright | ask the vendor, or keep internal |
 

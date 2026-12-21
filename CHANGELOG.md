@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (2026-12-21)
+
+- **CVE records:** the mirror relays `cveawg.mitre.org/api/cve/CVE-…` (that path only), fetched on demand and kept
+  like the Ubuntu and OSV lookups (`lookup_ttl`). netbox-patchmap 0.6.0 reads kernel.org's records there to judge
+  Proxmox kernels. No configuration change, unless `mirror.paths` has its own rule for this host. A feedhub with an
+  `upstream` needs the upstream on 0.2.1 first.
+
 ## 0.2.0 (2026-12-21)
 
 feedhub becomes the intake for NetBox, in two lanes; **to-dos move to NetBox** (netbox-patchmap 0.5.0).

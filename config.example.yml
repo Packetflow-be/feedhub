@@ -14,7 +14,7 @@ mirror:
   extra_sources:
     - {name: fortinet-psirt, kind: rss, every: 1h, url: https://filestore.fortinet.com/fortiguard/rss/ir.xml,
        attribution: Fortinet PSIRT advisories}
-  lookup_ttl: 12h                 # GitHub, Ubuntu, OSV answers are fetched again when asked after this long
+  lookup_ttl: 12h                 # GitHub, Ubuntu, OSV, CVE answers are fetched again when asked after this long
   keep_days: 30                   # and dropped when nobody asked for them this long
   prefetch_days: 120              # CSAF feeds: documents of entries updated this recently are fetched ahead
   github_token_env: FEEDHUB_GITHUB_TOKEN   # optional: GitHub allows 60 unauthenticated requests an hour
