@@ -58,6 +58,10 @@ class Miss(Exception):
     """Offline and not in the copy."""
 
 
+class TooMany(Exception):
+    """More new on-demand objects this hour than mirror.new_per_hour."""
+
+
 def normalize_query(query):
     return urllib.parse.urlencode(sorted(urllib.parse.parse_qsl(query or "", keep_blank_values=True)))
 
@@ -134,10 +138,14 @@ class Mirror:
         self.store = store
         self.hosts = self.m.hosts()
         if opener is None:
+            up_host = {urllib.parse.urlsplit(self.m.upstream.url).hostname} if self.m.upstream else None
+
             def opener(url, headers, timeout, verify_tls=True):
-                # Through an upstream feedhub: its own host is fine; from the origins: allowed hosts only
-                return default_opener(url, headers, timeout, verify_tls, None if self.m.upstream else self.hosts)
+                # Redirects stay on the upstream feedhub, or on allowed hosts (the token never follows elsewhere)
+                return default_opener(url, headers, timeout, verify_tls, up_host or self.hosts)
         self.opener = opener
+        self._hour = None
+        self._new = 0
         self.source_urls = {}
         for s in self.m.sources:
             host, path, query = split_url(s.url)
@@ -154,8 +162,8 @@ class Mirror:
         with gzip.open(self.path(obj["sha256"]), "rb") as f:
             return f.read()
 
-    def _store_body(self, body):
-        """Stream a body into the object store; (sha256, size)."""
+    def _store_body(self, body, limit=None):
+        """Stream a body into the object store; (sha256, size). Larger than `limit`: FetchError, nothing kept."""
         os.makedirs(self.cfg.objects_dir, exist_ok=True)
         h = hashlib.sha256()
         size = 0
@@ -166,6 +174,8 @@ class Mirror:
                     h.update(chunk)
                     gz.write(chunk)
                     size += len(chunk)
+                    if limit and size > limit:
+                        raise FetchError(f"larger than {limit} bytes")
             sha = h.hexdigest()
             dest = self.path(sha)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -178,8 +188,8 @@ class Mirror:
 
     # --- fetching -----------------------------------------------------------------------
 
-    def allowed(self, host):
-        return host in self.hosts
+    def allowed(self, host, path=None):
+        return host in self.hosts and (path is None or self.m.path_ok(host, path.lstrip("/")))
 
     def _request(self, host, path, query, old):
         """(url, headers, verify_tls) for the origin, or for the upstream feedhub."""
@@ -197,7 +207,7 @@ class Mirror:
         if host == "api.github.com":
             headers["Accept"] = "application/vnd.github+json"
             token = os.environ.get(self.m.github_token_env, "") if self.m.github_token_env else ""
-            if token:
+            if token and re.fullmatch(r"repos/[^/]+/[^/]+/security-advisories", path.strip("/")):
                 headers["Authorization"] = f"Bearer {token}"
         if old and old["status"] == 200:
             if old["etag"]:
@@ -216,7 +226,7 @@ class Mirror:
         url, headers, verify = self._request(host, path, normalize_query(query) if self.m.upstream else query, old)
         try:
             status, h, body = self.opener(url, headers, 300, verify)
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError: http.client.InvalidURL
             raise FetchError(f"{type(e).__name__}: {e}") from e
         # Through an upstream: when the origin was read there; else now
         origin_at = h.get("x-feedhub-fetched-at") if self.m.upstream else None
@@ -230,13 +240,17 @@ class Mirror:
         if status == 304 and old:
             self.store.update_object(key, **common)
             return self.store.object(key)
+        if status in (404, 410) and (source or (old and old["status"] == 200) or h.get("x-feedhub-miss")):
+            # A source, or something we hold, that is suddenly gone; or an upstream that doesn't hold it (yet):
+            # an error, not an answer. The copy stays.
+            raise FetchError(f"HTTP {status} from {url}", status)
         if status in (404, 410):
             self.store.put_object(key, status=404, content_type="", sha256="", size=0, etag="", last_modified="",
                                   **common)
             return self.store.object(key)
         if status != 200:
             raise FetchError(f"HTTP {status} from {url}", status)
-        sha, size = self._store_body(body)
+        sha, size = self._store_body(body, self.m.max_object_bytes)
         ctype = h.get("content-type", "application/octet-stream")
         self.store.put_object(key, status=200, content_type=ctype, sha256=sha, size=size,
                               etag=h.get("etag", "") if not self.m.upstream else "",
@@ -247,8 +261,8 @@ class Mirror:
         """(object, stale) for a client: from the copy when fresh enough, else fetched; stale when the fetch failed
         and an older copy is served. Raises NotAllowed, Miss (offline, not held) or FetchError."""
         host = host.lower()
-        if not self.allowed(host):
-            raise NotAllowed(host)
+        if not self.allowed(host, path):
+            raise NotAllowed(f"{host}/{path}")
         now = now or utcnow()
         key = object_key(host, path, query)
         src = self.source_urls.get(key)
@@ -260,6 +274,13 @@ class Mirror:
                 return obj, False
         if self.m.offline:
             raise Miss(key)
+        if obj is None and not src:
+            hour = now.strftime("%Y%m%d%H")
+            if hour != self._hour:
+                self._hour, self._new = hour, 0
+            if self._new >= self.m.new_per_hour:
+                raise TooMany(key)
+            self._new += 1
         try:
             obj = self.fetch(host, path, query, src.name if src else "", now)
             self.store.touch_object(key, now)
@@ -348,7 +369,7 @@ class Mirror:
                 host, path, query = split_url(u)
             except NotAllowed:
                 continue
-            if self.allowed(host) and not self.store.object(object_key(host, path, query)):
+            if self.allowed(host, path) and not self.store.object(object_key(host, path, query)):
                 todo.append(u)
         if todo:
             self.store.enqueue(todo, source)
@@ -359,7 +380,7 @@ class Mirror:
         for q in self.store.queued(limit or self.m.prefetch_per_tick):
             try:
                 host, path, query = split_url(q["url"])
-                if self.allowed(host):
+                if self.allowed(host, path):
                     self.fetch(host, path, query, "", now)
                     n += 1
             except (FetchError, NotAllowed) as e:
@@ -388,6 +409,7 @@ class Mirror:
         dropped = self.store.drop_unused(now - datetime.timedelta(days=self.m.keep_days))
         used = self.store.used_hashes()
         removed = 0
+        young = now.timestamp() - 3600  # a body written in the last hour may be waiting for its row
         if os.path.isdir(self.cfg.objects_dir):
             for sub in os.listdir(self.cfg.objects_dir):
                 d = os.path.join(self.cfg.objects_dir, sub)
@@ -395,8 +417,9 @@ class Mirror:
                     continue
                 for name in os.listdir(d):
                     sha = name.removesuffix(".gz")
-                    if name.endswith(".gz") and sha not in used:
-                        os.unlink(os.path.join(d, name))
+                    f = os.path.join(d, name)
+                    if name.endswith(".gz") and sha not in used and os.path.getmtime(f) < young:
+                        os.unlink(f)
                         removed += 1
         return len(dropped), removed
 
@@ -467,6 +490,8 @@ def import_bundle(cfg, store, src, allowed_signers=None, identity=None, now=None
     {imported, skipped}. With allowed_signers, the manifest's signature must verify (ssh-keygen -Y)."""
     now = now or utcnow()
     mirror = Mirror(cfg, store)
+    if not allowed_signers and cfg.mirror.bundle_signers:
+        allowed_signers, identity = cfg.mirror.bundle_signers, identity or cfg.mirror.bundle_identity
     counts = {"imported": 0, "skipped": 0}
     epss_changed = None
     with tarfile.open(src, "r:*") as tar:
@@ -490,10 +515,10 @@ def import_bundle(cfg, store, src, allowed_signers=None, identity=None, now=None
                 if not os.path.exists(dest):
                     member = tar.extractfile(f"objects/{o['sha256']}.gz")
                     with gzip.GzipFile(fileobj=member) as body:
-                        sha, _ = mirror._store_body(body)
-                    if sha != o["sha256"]:
-                        os.unlink(mirror.path(sha))
+                        data = body.read()
+                    if hashlib.sha256(data).hexdigest() != o["sha256"]:
                         raise ValueError(f"{key}: the body does not match its sha256")
+                    mirror._store_body(io.BytesIO(data))
             src_name = mirror.source_urls[key].name if key in mirror.source_urls else ""
             store.put_object(key, url=o["url"], host=host, source=src_name, status=o["status"],
                              content_type=o.get("content_type", ""), sha256=o["sha256"], size=o.get("size", 0),

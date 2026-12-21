@@ -178,7 +178,7 @@ advice:
 | OSV, Ubuntu CVE tracker | per-source licences, not checked | check first |
 | Vendor feeds (Fortinet PSIRT, …) | vendor copyright | ask the vendor, or keep internal |
 
-Put rate limits in the reverse proxy; set `github_token_env` (GitHub allows 60 unauthenticated requests an hour).
+Put rate limits in the reverse proxy. A public instance refuses `github_token_env` (anyone could make it ask GitHub with that token); GitHub then allows 60 requests an hour, so keep GitHub lookups on internal instances.
 
 ## Development
 

@@ -4,6 +4,8 @@ database: /var/lib/feedhub/feedhub.db
 base_url: https://feed.plant.example
 mirror:
   offline: true
+  bundle_signers: /etc/feedhub/allowed_signers   # unsigned bundles are refused
+  bundle_identity: feedhub
   extra_sources:                  # the same sources as the instance that writes the bundles
     - {name: fortinet-psirt, kind: rss, url: https://filestore.fortinet.com/fortiguard/rss/ir.xml}
 events:

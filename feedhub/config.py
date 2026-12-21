@@ -48,6 +48,17 @@ DEFAULT_HOSTS = (
     "ubuntu.com",  # Ubuntu CVE tracker
     "api.osv.dev",  # OSV (Debian and others)
 )
+# What may be asked of the default hosts (a regular expression on the path, without the leading /). A host
+# without a rule here (a source's host, allow_hosts) allows any path; mirror.paths adds or replaces rules.
+DEFAULT_PATHS = {
+    "wid.cert-bund.de": r"\.well-known/csaf/",
+    "www.cisa.gov": r"sites/default/files/feeds/",
+    "api.first.org": r"data/v1/epss$",
+    "epss.empiricalsecurity.com": r"epss_scores-[0-9a-z.-]+$",
+    "api.github.com": r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security-advisories$",
+    "ubuntu.com": r"security/cves/CVE-\d{4}-\d{4,}\.json$",
+    "api.osv.dev": r"v1/vulns/[A-Za-z0-9._:-]+$",
+}
 DEFAULT_SOURCES = (
     {"name": "wid", "kind": "csaf-rolie", "every": "1h",
      "url": "https://wid.cert-bund.de/.well-known/csaf/white/bsi-wid-white.json",
@@ -136,9 +147,18 @@ class Mirror:
     refresh_per_tick: int = 100
     github_token_env: str = ""
     user_agent: str = "Mozilla/5.0 (compatible; feedhub)"  # CISA refuses library default user agents
+    paths: dict = field(default_factory=dict)  # host → compiled path rule
+    max_object_bytes: int = 256 * 1024 * 1024  # the WID feed is ~55 MB
+    new_per_hour: int = 2000  # new objects fetched on demand per hour (all clients): more is a 429
+    bundle_signers: str = ""  # allowed_signers file: bundles must be signed by it (offline sites)
+    bundle_identity: str = "feedhub"
 
     def hosts(self):
         return set(DEFAULT_HOSTS) | {s.host for s in self.sources} | set(self.allow_hosts)
+
+    def path_ok(self, host, path):
+        rule = self.paths.get(host)
+        return rule is None or bool(rule.match(path))
 
     def source(self, name):
         return next((s for s in self.sources if s.name == name), None)
@@ -157,6 +177,8 @@ class Events:
     keep_days: int = 30  # events NetBox has not pulled by then are lost (it opens a to-do when that happens)
     log_keep_days: int = 14
     max_log_bytes: int = 1024 * 1024
+    max_body_bytes: int = 5 * 1024 * 1024  # a POST larger than this is refused (413) before it is read
+    page_bytes: int = 4 * 1024 * 1024  # /v1/events pages stop near this size (at least one event)
     expected: list = field(default_factory=list)  # runs that don't say how often they run: every from here
 
     def every_for(self, site, unit):
@@ -233,9 +255,21 @@ def _mirror(data, cfg):
     for h in hosts:
         if not HOST_RE.match(h):
             raise ConfigError(f"mirror.allow_hosts: {h!r} is not a host name")
+    paths = {}
+    for h, rule in {**DEFAULT_PATHS, **(m.get("paths") or {})}.items():
+        if rule in (None, "", "*"):
+            continue  # any path on this host
+        try:
+            paths[str(h).lower()] = re.compile(str(rule))
+        except re.error as e:
+            raise ConfigError(f"mirror.paths[{h}]: {e}") from None
+    public = bool(m.get("public", False))
+    if public and m.get("github_token_env"):
+        # Anyone could make feedhub ask GitHub with that token (and cache the answer for everyone)
+        raise ConfigError("mirror.github_token_env cannot be used with mirror.public")
     return Mirror(
         enabled=bool(m.get("enabled", True)),
-        public=bool(m.get("public", False)),
+        public=public,
         offline=bool(m.get("offline", False)),
         upstream=up,
         sources=sources,
@@ -247,6 +281,11 @@ def _mirror(data, cfg):
         refresh_per_tick=int(m.get("refresh_per_tick", 100)),
         github_token_env=m.get("github_token_env", ""),
         user_agent=m.get("user_agent", Mirror.user_agent),
+        paths=paths,
+        max_object_bytes=int(m.get("max_object_bytes", 256 * 1024 * 1024)),
+        new_per_hour=int(m.get("new_per_hour", 2000)),
+        bundle_signers=str(m.get("bundle_signers", "")),
+        bundle_identity=str(m.get("bundle_identity", "feedhub")),
     )
 
 
@@ -268,6 +307,8 @@ def _events(data, cfg):
         keep_days=int(e.get("keep_days", 30)),
         log_keep_days=int(e.get("log_keep_days", 14)),
         max_log_bytes=int(e.get("max_log_bytes", 1024 * 1024)),
+        max_body_bytes=int(e.get("max_body_bytes", 5 * 1024 * 1024)),
+        page_bytes=int(e.get("page_bytes", 4 * 1024 * 1024)),
         expected=expected,
     )
 
@@ -308,6 +349,8 @@ def parse(data):
     for t in data.get("tokens") or []:
         if not t.get("name") or not re.match(r"^[0-9a-f]{64}$", str(t.get("sha256", ""))):
             raise ConfigError("each token needs a name and a sha256 (64 hex characters)")
+        if "sites" in t and not t["sites"]:
+            raise ConfigError(f"token {t['name']}: sites is empty (leave it out for every site)")
         sites = [str(s) for s in t.get("sites") or ["*"]]
         cfg.tokens.append(Token(name=t["name"], sha256=t["sha256"], read=_scopes(t.get("read"), "read", t["name"], cfg),
                                 write=_scopes(t.get("write"), "write", t["name"], cfg), sites=sites))

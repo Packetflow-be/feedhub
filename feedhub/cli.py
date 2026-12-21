@@ -34,8 +34,9 @@ def main(argv=None):
     ex.add_argument("--sign-key", help="SSH private key: sign the manifest (ssh-keygen -Y sign)")
     im = bsub.add_parser("import", help="load a bundle into this copy")
     im.add_argument("src")
-    im.add_argument("--allowed-signers", help="ssh allowed_signers file: refuse a bundle not signed by it")
-    im.add_argument("--identity", default="feedhub", help="the signer's identity in allowed_signers")
+    im.add_argument("--allowed-signers", help="ssh allowed_signers file: refuse a bundle not signed by it "
+                    "(default mirror.bundle_signers)")
+    im.add_argument("--identity", help="the signer's identity in allowed_signers (default mirror.bundle_identity)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 

@@ -71,6 +71,8 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
+        # A new database gets a new id: a reader holding a cursor of another database starts over
+        self.db.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('db_id', ?)", (uuid.uuid4().hex,))
         # 0.1.0 tables (items, runs) stay where they are, unused: a downgrade still finds them.
 
     # --- events -------------------------------------------------------------------------
@@ -82,8 +84,9 @@ class Store:
                                   (iso(now or utcnow()), site, kind, writer, json.dumps(body, sort_keys=True)))
             return cur.lastrowid
 
-    def events(self, after=0, sites=None, limit=500):
-        """Events after a number, oldest first; sites=None means every site."""
+    def events(self, after=0, sites=None, limit=500, max_bytes=None):
+        """Events after a number, oldest first; sites=None means every site. Stops before max_bytes of bodies
+        (but returns at least one event)."""
         q, args = "SELECT * FROM events WHERE seq>?", [after]
         if sites is not None:
             if not sites:
@@ -92,10 +95,15 @@ class Store:
             args += list(sites)
         q += " ORDER BY seq LIMIT ?"
         args.append(limit)
+        out, size = [], 0
         with self.lock:
-            rows = self.db.execute(q, args).fetchall()
-        return [{"seq": r["seq"], "received": r["received"], "site": r["site"], "kind": r["kind"],
-                 "writer": r["writer"], "body": json.loads(r["body"])} for r in rows]
+            for r in self.db.execute(q, args):
+                size += len(r["body"])
+                if max_bytes and out and size > max_bytes:
+                    break
+                out.append({"seq": r["seq"], "received": r["received"], "site": r["site"], "kind": r["kind"],
+                            "writer": r["writer"], "body": json.loads(r["body"])})
+        return out
 
     def event_bounds(self):
         """(oldest, latest) event numbers still held; latest counts deleted ones too (AUTOINCREMENT)."""

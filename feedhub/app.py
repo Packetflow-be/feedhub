@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__, render, worker
 from .config import ConfigError, seconds
-from .mirror import FetchError, Mirror, Miss, NotAllowed
+from .mirror import FetchError, Mirror, Miss, NotAllowed, TooMany
 from .store import Store, iso, utcnow
 
 log = logging.getLogger("feedhub")
@@ -19,6 +19,45 @@ COOKIE = "feedhub_token"
 Priority = Literal["p1", "p2", "p3", "p4"]
 SAFE = r"^[A-Za-z0-9][A-Za-z0-9._@:/|+=-]*$"
 SITE = r"^[A-Za-z0-9._-]*$"
+
+
+class BodyLimit:
+    """Refuse request bodies over a size before anything reads them (413)."""
+
+    def __init__(self, app, limit):
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PUT", "PATCH"):
+            return await self.app(scope, receive, send)
+        length = dict(scope["headers"]).get(b"content-length")
+        if length is not None and (not length.isdigit() or int(length) > self.limit):
+            return await self._refuse(send)
+        seen = 0
+
+        async def limited():
+            nonlocal seen
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > self.limit:
+                raise HTTPException(413, "request too large")
+            return message
+        try:
+            return await self.app(scope, limited, send)
+        except HTTPException:
+            return await self._refuse(send)
+
+    @staticmethod
+    async def _refuse(send):
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"detail": "request too large"}'})
+
+
+# Mirror answers are someone else's content on our origin: never let a browser run it here
+MIRROR_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'",
+                  "Cache-Control": "no-cache"}
 
 
 class ItemIn(BaseModel):
@@ -106,6 +145,7 @@ def create_app(cfg, store=None, background=True, opener=None):
     app.state.store = store
     app.state.cfg = cfg
     app.state.mirror = mirror
+    app.add_middleware(BodyLimit, limit=cfg.events.max_body_bytes)
 
     def presented(request):
         auth = request.headers.get("authorization", "")
@@ -179,19 +219,30 @@ def create_app(cfg, store=None, background=True, opener=None):
     @app.get("/v1/mirror/{host}/{path:path}")
     def mirrored(host: str, path: str, request: Request, t: MaybeAuth):
         need(t, "read", "mirror")
+        # The path as the client sent it (still percent-encoded): relayed as it is, not decoded and re-joined
+        raw = request.scope.get("raw_path", b"").decode("latin-1")
+        prefix = f"/v1/mirror/{host}/"
+        if raw.startswith(prefix):
+            path = raw[len(prefix):]
         query = request.url.query
         try:
             answer = mirror.epss_answer(path, query) if host == "api.first.org" else None
             if answer is not None:
-                return JSONResponse(answer, headers={"X-Feedhub-Fetched-At": _epss_fetched(mirror) or iso(utcnow())})
+                return JSONResponse(answer, headers={**MIRROR_HEADERS,
+                                                     "X-Feedhub-Fetched-At": _epss_fetched(mirror) or iso(utcnow())})
             obj, stale = mirror.get(host, path, query)
         except NotAllowed:
-            raise HTTPException(404, f"{host} is not mirrored here") from None
+            raise HTTPException(404, "not mirrored here (host or path not allowed)") from None
+        except TooMany:
+            raise HTTPException(429, "too many new documents asked for this hour", headers={"Retry-After": "600"}) \
+                from None
         except Miss:
             raise HTTPException(404, "not in this copy (offline)", headers={"X-Feedhub-Miss": "1"}) from None
         except FetchError as e:
             raise HTTPException(502, f"upstream: {e}") from None
-        headers = {"X-Feedhub-Fetched-At": obj["origin_fetched_at"], "Cache-Control": "no-cache"}
+        headers = {**MIRROR_HEADERS, "X-Feedhub-Fetched-At": obj["origin_fetched_at"]}
+        if any(x in obj["content_type"].lower() for x in ("html", "svg", "javascript")):
+            headers["Content-Disposition"] = "attachment"
         if stale:
             headers["X-Feedhub-Stale"] = "1"
         if obj["status"] != 200:
@@ -211,6 +262,9 @@ def create_app(cfg, store=None, background=True, opener=None):
                     yield chunk
         return StreamingResponse(body(), media_type=obj["content_type"],
                                  headers={**headers, "Content-Length": str(obj["size"])})
+
+    if not cfg.events.enabled:
+        return app
 
     # --- events lane: writes (the 0.1.0 payloads, unchanged) ------------------------------------
 
@@ -263,13 +317,14 @@ def create_app(cfg, store=None, background=True, opener=None):
         else:
             sites = None if t.all_sites else t.sites
         oldest, latest = store.event_bounds()
-        events = store.events(after, sites, limit)
+        events = store.events(after, sites, limit, cfg.events.page_bytes)
         last = events[-1]["seq"] if events else max(after, 0)
         # Events were deleted (keep_days) before this reader got them
         gap = after > 0 and after < oldest - 1
         store.set_meta(f"reader:{t.name}", f"{iso(utcnow())} {last}")
-        return {"events": events, "last": last, "latest": latest, "oldest": oldest, "gap": gap,
-                "more": len(events) == limit}
+        more = len(events) == limit or (bool(events) and bool(store.events(last, sites, 1)))
+        return {"events": events, "last": last, "latest": latest, "oldest": oldest, "gap": gap, "more": more,
+                "db": store.get_meta("db_id")}
 
     @app.get("/v1/logs/{log_id}")
     def get_log(log_id: str, t: Auth):
