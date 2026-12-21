@@ -1,0 +1,11 @@
+# A public advisory mirror: the mirror lane only, no token to read it, no events lane at all.
+# Check the terms of every source you add before publishing it (see README, "Public mirror"). No GitHub token here:
+# anyone could make feedhub use it. Put rate limits in the reverse proxy.
+database: /var/lib/feedhub/feedhub.db
+base_url: https://feed.example.com
+mirror:
+  public: true
+  new_per_hour: 500               # new on-demand documents per hour, for everyone together
+  max_object_bytes: 134217728
+events: false
+tokens: []

@@ -1,39 +1,45 @@
-# feedhub configuration. Secrets never go here: tokens as their sha256 (feedhub hash-token), webhooks and the
-# NetBox token by the name of an environment variable (systemd EnvironmentFile). Quote the sha256 values: YAML
-# reads an all-digit hash as a number.
+# feedhub configuration (internal instance: both lanes). Secrets never go here: tokens as their sha256
+# (feedhub hash-token), the upstream and GitHub tokens by the name of an environment variable (systemd
+# EnvironmentFile). Quote the sha256 values: YAML reads an all-digit hash as a number.
 database: /var/lib/feedhub/feedhub.db
+# data_dir: /var/lib/feedhub      # mirror bodies under <data_dir>/objects (default: next to the database)
 base_url: https://feed.internal.example.com
-timezone: Europe/Brussels
 tick: 60
 
-channels:
-  advisories:
-    title: Advisories
-    retention_days: 30      # done items stay in the feeds this long
-    keep_days: 365          # and in the database this long
-    teams: {webhook_env: FEEDHUB_TEAMS_ADVISORIES, immediate: p1, digest: p2, digest_at: "07:00"}
-  patching:
-    title: Patching
-  runs:
-    title: Automation runs
-    teams: {webhook_env: FEEDHUB_TEAMS_RUNS, immediate: p2, resolved: true}
+# Mirror lane: public advisory data relayed as published. NetBox (netbox-patchmap, feedhub_url) reads every
+# advisory source through it; a customer's feedhub can use this one as its upstream.
+mirror:
+  public: false                   # true: no token needed to read /v1/mirror and /v1/sources
+  # sources: [...]                # replaces the defaults (WID, KEV, EPSS); extra_sources adds to them
+  extra_sources:
+    - {name: fortinet-psirt, kind: rss, every: 1h, url: https://filestore.fortinet.com/fortiguard/rss/ir.xml,
+       attribution: Fortinet PSIRT advisories}
+  lookup_ttl: 12h                 # GitHub, Ubuntu, OSV answers are fetched again when asked after this long
+  keep_days: 30                   # and dropped when nobody asked for them this long
+  prefetch_days: 120              # CSAF feeds: documents of entries updated this recently are fetched ahead
+  github_token_env: FEEDHUB_GITHUB_TOKEN   # optional: GitHub allows 60 unauthenticated requests an hour
+  # allow_hosts: [cdn.vendor.example]      # more hosts that may be fetched on demand
 
-tokens:
-  - {name: admin, sha256: "0000000000000000000000000000000000000000000000000000000000000000", read: ["*"]}
-  - {name: netbox, sha256: "1111111111111111111111111111111111111111111111111111111111111111", read: [advisories, patching]}
-  - {name: patch, sha256: "2222222222222222222222222222222222222222222222222222222222222222", write: [patching]}
-  - {name: runs, sha256: "3333333333333333333333333333333333333333333333333333333333333333", write: [runs]}
-
-runs:
-  channel: runs
-  expected:                 # a unit that stops reporting opens <unit>/missed after 1.5 x every
-    - {site: site1, unit: patch-site1.service, every: 1d}
+# Events lane: runs, items and syncs reported by sites, kept until NetBox pulls them (and keep_days).
+events:
+  keep_days: 30
+  log_keep_days: 14               # whole outputs of failed runs (NetBox links to them)
+  max_log_bytes: 1048576
+  expected:                       # for runs that don't say --every themselves
     - {site: site1, unit: zabbix-status.service, every: 15m}
 
-collectors:
-  patchmap:                 # netbox-patchmap: open advisory matches → channel
-    url: https://netbox.example.com
-    token_env: FEEDHUB_NETBOX_TOKEN   # read-only, the patchmap endpoints are enough
-    site: site1
-    channel: advisories
-    every: 15m
+tokens:
+  # NetBox of site1: pulls that site's events and reads the mirror
+  - {name: netbox-site1, sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+     read: [events, mirror], sites: [site1]}
+  # writers: the patch run, timers, Ansible (one per site)
+  - {name: patch-site1, sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+     write: [events], sites: [site1]}
+  - {name: runs-site1, sha256: "2222222222222222222222222222222222222222222222222222222222222222",
+     write: [events], sites: [site1]}
+  # a customer's feedhub that uses this one as its upstream: the mirror only
+  - {name: downstream-cust1, sha256: "3333333333333333333333333333333333333333333333333333333333333333",
+     read: [mirror]}
+  # a person: everything, every site
+  - {name: admin, sha256: "4444444444444444444444444444444444444444444444444444444444444444",
+     read: [events, mirror], write: [events]}
