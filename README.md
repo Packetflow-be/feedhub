@@ -44,6 +44,9 @@ POST /v1/runs   {"unit": "patch-site-pack.service", "site": "pack00bel", "host":
 An item: `key` (≤ 200), `title` (≤ 300), `summary`, `priority` `p1`…`p4` (default `p3`), `status` `open|done`,
 `host`, `link` (http/https), `action` (what to do, e.g. the command to run).
 
+A `done` for a key that never opened is skipped, and a done item stays as it was closed: a source can send
+"done" for everything that is fine on every run without filling the feed.
+
 `feedhub-post` (one stdlib-only file, `feedhub/post.py`) does this from shell, systemd and cron:
 
 ```

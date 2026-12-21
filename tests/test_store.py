@@ -54,12 +54,19 @@ def test_more_urgent_priority_is_announced_again(store):
 
 
 def test_order_and_retention(store):
-    store.upsert("patching", "s1", "p", [item("low", priority="p4"), item("high", priority="p1"),
-                                         item("old", status="done")], NOW - datetime.timedelta(days=10))
+    old = NOW - datetime.timedelta(days=10)
+    store.upsert("patching", "s1", "p", [item("low", priority="p4"), item("high", priority="p1"), item("old"),
+                                         item("recent")], old)
+    store.upsert("patching", "s1", "p", [item("old", status="done")], old)
     store.upsert("patching", "s1", "p", [item("recent", status="done")], NOW)
     keys = [i["key"] for i in store.channel_items("patching", 7, NOW)]
     assert keys == ["high", "low", "recent"]
     assert store.purge("patching", 5, NOW) == 1
+
+
+def test_done_for_an_unknown_item_is_skipped(store):
+    assert store.upsert("patching", "s1", "p", [item("never", status="done")], NOW) == {"skipped": 1}
+    assert store.items(["patching"]) == []
 
 
 def test_counts_and_priority_filter(store):
@@ -81,3 +88,13 @@ def test_backup(store, tmp_path):
     store.backup(str(tmp_path / "b.db"))
     from feedhub.store import Store
     assert len(Store(str(tmp_path / "b.db")).items(["patching"])) == 1
+
+
+def test_a_done_item_stays_as_it_was_closed(store):
+    store.upsert("patching", "s1", "p", [item("a", title="patching failed")], NOW)
+    store.upsert("patching", "s1", "p", [item("a", title="patching failed", status="done")], NOW)
+    later = NOW + datetime.timedelta(days=1)
+    assert store.upsert("patching", "s1", "p", [item("a", title="patching ok", status="done")], later) == {
+        "unchanged": 1}
+    [row] = store.items(["patching"])
+    assert row["title"] == "patching failed" and row["updated"] == "2026-12-21T10:00:00Z"

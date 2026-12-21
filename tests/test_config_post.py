@@ -96,3 +96,10 @@ def test_example_config_parses():
     import yaml
     cfg = parse(yaml.safe_load((pathlib.Path(__file__).parent.parent / "config.example.yml").read_text()))
     assert list(cfg.channels) == ["advisories", "patching", "runs"] and cfg.patchmap.every == 900
+
+
+def test_digest_at_read_as_base_60_by_yaml():
+    import yaml
+    text = "database: x\nchannels:\n  a:\n    teams: {webhook_env: H, digest: p2, digest_at: 19:00}"
+    cfg = parse(yaml.safe_load(text))
+    assert cfg.channels["a"].teams.digest_at == "19:00"

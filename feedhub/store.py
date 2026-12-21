@@ -82,16 +82,16 @@ class Store:
         values["priority"] = values["priority"] or "p3"
         row = self._get(channel, site, item["key"])
         if row is None:
-            done = status == "done"
-            # An item that arrives already done was never announced, and never will be
+            if status == "done":  # closing what never opened: nothing to show
+                return "skipped"
             self.db.execute(
                 "INSERT INTO items (channel, site, key, source, title, summary, priority, status, host, link, action,"
-                " first_seen, updated, closed, announced, announced_closed)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " first_seen, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (channel, site, item["key"], source, values["title"], values["summary"], values["priority"], status,
-                 values["host"], values["link"], values["action"], t, t, t if done else None,
-                 t if done else None, t if done else None))
+                 values["host"], values["link"], values["action"], t, t))
             return "new"
+        if row["status"] == "done" and status == "done":  # still done: leave it as it was closed
+            return "unchanged"
         changed = any(row[k] != values[k] for k in CONTENT)
         if row["status"] == "done" and status == "open":
             self.db.execute(

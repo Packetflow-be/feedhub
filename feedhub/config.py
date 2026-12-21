@@ -158,6 +158,8 @@ def parse(data):
             t = c["teams"]
             if not t.get("webhook_env"):
                 raise ConfigError(f"channel {name}: teams needs webhook_env")
+            if isinstance(t.get("digest_at"), int):  # YAML 1.1 reads an unquoted 19:00 as 1140 (base 60)
+                t = {**t, "digest_at": f"{t['digest_at'] // 60:02d}:{t['digest_at'] % 60:02d}"}
             if not re.match(r"^\d{2}:\d{2}$", str(t.get("digest_at", "07:00"))):
                 raise ConfigError(f"channel {name}: digest_at is HH:MM")
             teams = Teams(
