@@ -47,6 +47,7 @@ DEFAULT_HOSTS = (
     "api.github.com",  # repository security advisories
     "ubuntu.com",  # Ubuntu CVE tracker
     "api.osv.dev",  # OSV (Debian and others)
+    "cveawg.mitre.org",  # CVE records (kernel.org's say which stable release has the fix)
 )
 # What may be asked of the default hosts (a regular expression on the path, without the leading /). A host
 # without a rule here (a source's host, allow_hosts) allows any path; mirror.paths adds or replaces rules.
@@ -58,6 +59,7 @@ DEFAULT_PATHS = {
     "api.github.com": r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security-advisories$",
     "ubuntu.com": r"security/cves/CVE-\d{4}-\d{4,}\.json$",
     "api.osv.dev": r"v1/vulns/[A-Za-z0-9._:-]+$",
+    "cveawg.mitre.org": r"api/cve/CVE-\d{4}-\d{4,}\Z",
 }
 DEFAULT_SOURCES = (
     {"name": "wid", "kind": "csaf-rolie", "every": "1h",

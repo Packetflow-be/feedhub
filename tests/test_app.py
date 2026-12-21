@@ -16,7 +16,7 @@ def client(cfg, store, net):
 
 def test_healthz_needs_no_token(client):
     r = client.get("/healthz").json()
-    assert r["status"] == "ok" and r["version"] == "0.2.0" and r["events"]["enabled"]
+    assert r["status"] == "ok" and r["version"] == "0.2.1" and r["events"]["enabled"]
     assert set(r["mirror"]["sources"]) == {"wid", "kev", "epss", "fortinet"}
 
 

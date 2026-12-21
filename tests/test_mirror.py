@@ -182,3 +182,20 @@ def test_redirects_stay_on_allowed_hosts():
         assert status == 502
     finally:
         srv.shutdown()
+
+
+def test_cve_records_one_at_a_time_and_nothing_else(cfg, store):
+    url = "https://cveawg.mitre.org/api/cve/CVE-2026-53266"
+    net = Upstream({url: (200, {"Content-Type": "application/json"}, b'{"dataType": "CVE_RECORD"}')})
+    m = Mirror(cfg, store, net)
+    obj, stale = m.get("cveawg.mitre.org", "api/cve/CVE-2026-53266", now=NOW)
+    assert obj["status"] == 200 and not stale
+    m.get("cveawg.mitre.org", "api/cve/CVE-2026-53266", now=NOW + datetime.timedelta(hours=1))
+    assert len(net.calls) == 1  # from the copy
+    m.get("cveawg.mitre.org", "api/cve/CVE-2026-53266", now=NOW + datetime.timedelta(hours=13))
+    assert len(net.calls) == 2  # older than lookup_ttl
+    for path in ("api/cve", "api/cve/", "api/cve/CVE-2026-1", "api/cve/CVE-2026-53266/x", "api/cve/CVE-2026-53266\n",
+                 "api/cve/../org", "api/cve-id/CVE-2026-53266", "api/org", "x/api/cve/CVE-2026-53266"):
+        with pytest.raises(NotAllowed):
+            m.get("cveawg.mitre.org", path, now=NOW)
+    assert len(net.calls) == 2
