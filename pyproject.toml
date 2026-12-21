@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feedhub"
+dynamic = ["version"]
+description = "Operational to-dos (advisories, patching, automation runs) as Atom/RSS/JSON feeds, with Teams notifications"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Packetflow" }]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx>=0.27", "feedparser>=6", "ruff"]
+
+[project.scripts]
+feedhub = "feedhub.cli:main"
+feedhub-post = "feedhub.post:main"
+
+[project.urls]
+Homepage = "https://github.com/Packetflow-be/feedhub"
+Issues = "https://github.com/Packetflow-be/feedhub/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "feedhub.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["feedhub*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
