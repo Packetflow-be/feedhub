@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-21)
 
 feedhub becomes the intake for NetBox, in two lanes; **to-dos move to NetBox** (netbox-patchmap 0.5.0).
 

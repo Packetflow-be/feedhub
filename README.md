@@ -156,8 +156,9 @@ Configurations: [config.example.yml](config.example.yml) (internal, both lanes),
 The 0.1.0 configuration still loads (`check-config` lists how it was read): channel names in a token's read/write
 become the `events`/`mirror` scopes, `runs.expected` becomes `events.expected` (runs that don't say `--every` get it
 from there), `channels` and `collectors` are ignored. The writers (patch role, `feedhub-post`, timers) need no
-change. Order: netbox-patchmap 0.5.0 with `feedhub_url`/`feedhub_token` first (it starts pulling events and opens
-the to-dos), then feedhub 0.2.0. The token that 0.1.0's patchmap collector used to read NetBox is no longer needed.
+change. Order: feedhub 0.2.0 first (its mirror must answer before NetBox reads advisories through it), then
+netbox-patchmap 0.5.0 with `feedhub_url`/`feedhub_token` right after (it pulls the events that came in meanwhile
+and opens the to-dos). The token that 0.1.0's patchmap collector used to read NetBox is no longer needed.
 
 ## Public mirror
 
