@@ -1,0 +1,15 @@
+# An offline site (air-gapped plant): the mirror never fetches, it serves what `feedhub bundle import` brought in
+# (signed bundles only, verified with ssh-keygen); NetBox reads advisories from it and pulls the site's events.
+database: /var/lib/feedhub/feedhub.db
+base_url: https://feed.plant.example
+mirror:
+  offline: true
+  extra_sources:                  # the same sources as the instance that writes the bundles
+    - {name: fortinet-psirt, kind: rss, url: https://filestore.fortinet.com/fortiguard/rss/ir.xml}
+events:
+  keep_days: 60                   # NetBox may be down longer on a plant without anyone near
+tokens:
+  - {name: netbox-plant1, sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+     read: [events, mirror], sites: [plant1]}
+  - {name: runs-plant1, sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+     write: [events], sites: [plant1]}

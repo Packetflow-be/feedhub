@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "feedhub"
 dynamic = ["version"]
-description = "Operational to-dos (advisories, patching, automation runs) as Atom/RSS/JSON feeds, with Teams notifications"
+description = "An advisory mirror and an automation events relay for NetBox: public data relayed as published, runs and reports kept until NetBox pulls them"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "httpx>=0.27", "feedparser>=6", "ruff"]
+test = ["pytest>=8", "httpx>=0.27", "ruff"]
 
 [project.scripts]
 feedhub = "feedhub.cli:main"
@@ -39,6 +39,10 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Ansible plugins keep DOCUMENTATION above their imports
+"contrib/ansible/*" = ["E402"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,49 +1,52 @@
-"""SQLite storage: items (one per problem, upserted by channel + site + key), runs, meta."""
+"""SQLite storage. Events lane: events (append-only, numbered), logs. Mirror lane: objects (metadata; the bodies
+are files, see mirror.py), the prefetch queue, the EPSS scores. Plus meta (small state)."""
 import datetime
+import gzip
+import json
 import sqlite3
 import threading
-
-from .config import PRIORITIES, rank
+import uuid
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS items (
-    id INTEGER PRIMARY KEY,
-    channel TEXT NOT NULL,
-    site TEXT NOT NULL DEFAULT '',
-    key TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL DEFAULT '',
-    priority TEXT NOT NULL DEFAULT 'p3',
-    status TEXT NOT NULL DEFAULT 'open',
-    host TEXT NOT NULL DEFAULT '',
-    link TEXT NOT NULL DEFAULT '',
-    action TEXT NOT NULL DEFAULT '',
-    first_seen TEXT NOT NULL,
-    updated TEXT NOT NULL,
-    closed TEXT,
-    announced TEXT,
-    announced_closed TEXT,
-    UNIQUE (channel, site, key)
-);
-CREATE INDEX IF NOT EXISTS items_channel ON items (channel, status, updated);
-CREATE TABLE IF NOT EXISTS runs (
-    site TEXT NOT NULL DEFAULT '',
-    unit TEXT NOT NULL,
-    host TEXT NOT NULL DEFAULT '',
-    result TEXT NOT NULL,
-    exit_status TEXT NOT NULL DEFAULT '',
-    started TEXT,
-    finished TEXT NOT NULL,
-    last_success TEXT,
-    runs INTEGER NOT NULL DEFAULT 0,
-    failures INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (site, unit)
-);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    received TEXT NOT NULL,
+    site TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    writer TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_site ON events (site, seq);
+CREATE TABLE IF NOT EXISTS logs (
+    id TEXT PRIMARY KEY,
+    site TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS objects (
+    key TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    host TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    status INTEGER NOT NULL,
+    content_type TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL,
+    origin_fetched_at TEXT NOT NULL,
+    last_used TEXT NOT NULL,
+    etag TEXT NOT NULL DEFAULT '',
+    last_modified TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS objects_used ON objects (source, last_used);
+CREATE TABLE IF NOT EXISTS queue (url TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', added TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS epss (cve TEXT PRIMARY KEY, epss TEXT NOT NULL, percentile TEXT NOT NULL);
 """
 
-CONTENT = ("title", "summary", "priority", "host", "link", "action")
+OBJECT_FIELDS = ("url", "host", "source", "status", "content_type", "sha256", "size", "fetched_at",
+                 "origin_fetched_at", "last_used", "etag", "last_modified")
 
 
 def utcnow():
@@ -68,201 +71,195 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
+        # 0.1.0 tables (items, runs) stay where they are, unused: a downgrade still finds them.
 
-    # --- items ------------------------------------------------------------------
+    # --- events -------------------------------------------------------------------------
 
-    def _get(self, channel, site, key):
-        return self.db.execute("SELECT * FROM items WHERE channel=? AND site=? AND key=?",
-                               (channel, site, key)).fetchone()
-
-    def _upsert(self, channel, site, source, item, now):
-        t = iso(now)
-        status = item.get("status", "open")
-        values = {k: item.get(k, "") or "" for k in CONTENT}
-        values["priority"] = values["priority"] or "p3"
-        row = self._get(channel, site, item["key"])
-        if row is None:
-            if status == "done":  # closing what never opened: nothing to show
-                return "skipped"
-            self.db.execute(
-                "INSERT INTO items (channel, site, key, source, title, summary, priority, status, host, link, action,"
-                " first_seen, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (channel, site, item["key"], source, values["title"], values["summary"], values["priority"], status,
-                 values["host"], values["link"], values["action"], t, t))
-            return "new"
-        if row["status"] == "done" and status == "done":  # still done: leave it as it was closed
-            return "unchanged"
-        changed = any(row[k] != values[k] for k in CONTENT)
-        if row["status"] == "done" and status == "open":
-            self.db.execute(
-                "UPDATE items SET source=?, title=?, summary=?, priority=?, host=?, link=?, action=?, status='open',"
-                " updated=?, closed=NULL, announced=NULL, announced_closed=NULL WHERE id=?",
-                (source, *(values[k] for k in CONTENT), t, row["id"]))
-            return "reopened"
-        if row["status"] == "open" and status == "done":
-            self.db.execute(
-                "UPDATE items SET source=?, title=?, summary=?, priority=?, host=?, link=?, action=?, status='done',"
-                " updated=?, closed=? WHERE id=?",
-                (source, *(values[k] for k in CONTENT), t, t, row["id"]))
-            return "closed"
-        if not changed:
-            return "unchanged"
-        # More urgent than what was announced: announce again
-        again = row["status"] == "open" and rank(values["priority"]) < rank(row["priority"])
-        self.db.execute(
-            "UPDATE items SET source=?, title=?, summary=?, priority=?, host=?, link=?, action=?, updated=?"
-            + (", announced=NULL" if again else "") + " WHERE id=?",
-            (source, *(values[k] for k in CONTENT), t, row["id"]))
-        return "changed"
-
-    def upsert(self, channel, site, source, items, now=None):
-        now = now or utcnow()
-        counts = {}
+    def add_event(self, site, kind, writer, body, now=None):
+        """Append one event; returns its number."""
         with self.lock:
-            self.db.execute("BEGIN")
-            try:
-                for item in items:
-                    r = self._upsert(channel, site, source, item, now)
-                    counts[r] = counts.get(r, 0) + 1
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
-        return counts
+            cur = self.db.execute("INSERT INTO events (received, site, kind, writer, body) VALUES (?,?,?,?,?)",
+                                  (iso(now or utcnow()), site, kind, writer, json.dumps(body, sort_keys=True)))
+            return cur.lastrowid
 
-    def sync(self, channel, site, source, items, now=None):
-        """items is the complete open set of `source` for this channel and site: other open items close."""
-        now = now or utcnow()
-        counts = {}
-        keys = {i["key"] for i in items}
-        with self.lock:
-            self.db.execute("BEGIN")
-            try:
-                for item in items:
-                    r = self._upsert(channel, site, source, {**item, "status": "open"}, now)
-                    counts[r] = counts.get(r, 0) + 1
-                gone = [r["id"] for r in self.db.execute(
-                    "SELECT id, key FROM items WHERE channel=? AND site=? AND source=? AND status='open'",
-                    (channel, site, source)) if r["key"] not in keys]
-                for i in gone:
-                    self.db.execute("UPDATE items SET status='done', closed=?, updated=? WHERE id=?",
-                                    (iso(now), iso(now), i))
-                if gone:
-                    counts["closed"] = counts.get("closed", 0) + len(gone)
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
-        return counts
-
-    def close(self, channel, site, keys, now=None):
-        """Close these open items as they are (title and text kept); returns how many closed."""
-        t = iso(now or utcnow())
-        n = 0
-        with self.lock:
-            for k in keys:
-                n += self.db.execute("UPDATE items SET status='done', closed=?, updated=? WHERE channel=? AND site=?"
-                                     " AND key=? AND status='open'", (t, t, channel, site, k)).rowcount
-        return n
-
-    def items(self, channels, site=None, status=None, max_priority=None, done_since=None, limit=1000):
-        """Items of these channels, most urgent open first, then the most recently changed.
-
-        done_since: done items closed before this time are left out (the feeds' retention)."""
-        if not channels:
-            return []
-        q = f"SELECT * FROM items WHERE channel IN ({','.join('?' * len(channels))})"
-        args = list(channels)
-        if site:
-            q += " AND site=?"
-            args.append(site)
-        if status:
-            q += " AND status=?"
-            args.append(status)
-        if max_priority:
-            allowed = PRIORITIES[: rank(max_priority) + 1]
-            q += f" AND priority IN ({','.join('?' * len(allowed))})"
-            args += allowed
-        if done_since:
-            q += " AND (status='open' OR closed>=?)"
-            args.append(iso(done_since))
-        q += " ORDER BY status='done', CASE WHEN status='open' THEN priority END, updated DESC LIMIT ?"
+    def events(self, after=0, sites=None, limit=500):
+        """Events after a number, oldest first; sites=None means every site."""
+        q, args = "SELECT * FROM events WHERE seq>?", [after]
+        if sites is not None:
+            if not sites:
+                return []
+            q += f" AND site IN ({','.join('?' * len(sites))})"
+            args += list(sites)
+        q += " ORDER BY seq LIMIT ?"
         args.append(limit)
         with self.lock:
-            return [dict(r) for r in self.db.execute(q, args)]
+            rows = self.db.execute(q, args).fetchall()
+        return [{"seq": r["seq"], "received": r["received"], "site": r["site"], "kind": r["kind"],
+                 "writer": r["writer"], "body": json.loads(r["body"])} for r in rows]
 
-    def channel_items(self, channel, retention_days, now=None, **kw):
-        now = now or utcnow()
-        return self.items([channel], done_since=now - datetime.timedelta(days=retention_days), **kw)
-
-    def counts(self):
-        """{channel: {priority: open items}}"""
+    def event_bounds(self):
+        """(oldest, latest) event numbers still held; latest counts deleted ones too (AUTOINCREMENT)."""
         with self.lock:
-            rows = self.db.execute("SELECT channel, priority, count(*) n FROM items WHERE status='open'"
-                                   " GROUP BY channel, priority").fetchall()
+            r = self.db.execute("SELECT min(seq) lo, max(seq) hi FROM events").fetchone()
+            seqrow = self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+        latest = seqrow["seq"] if seqrow else 0
+        return (r["lo"] or latest + 1), latest
+
+    def event_counts(self, since):
+        with self.lock:
+            rows = self.db.execute("SELECT site, kind, count(*) n FROM events WHERE received>=? GROUP BY site, kind",
+                                   (iso(since),)).fetchall()
         out = {}
         for r in rows:
-            out.setdefault(r["channel"], {})[r["priority"]] = r["n"]
+            out.setdefault(r["site"], {})[r["kind"]] = r["n"]
         return out
 
-    def purge(self, channel, keep_days, now=None):
+    def purge_events(self, keep_days, log_keep_days, now=None):
         now = now or utcnow()
-        cutoff = iso(now - datetime.timedelta(days=keep_days))
         with self.lock:
-            return self.db.execute("DELETE FROM items WHERE channel=? AND status='done' AND closed<?",
-                                   (channel, cutoff)).rowcount
+            n = self.db.execute("DELETE FROM events WHERE received<?",
+                                (iso(now - datetime.timedelta(days=keep_days)),)).rowcount
+            m = self.db.execute("DELETE FROM logs WHERE created<?",
+                                (iso(now - datetime.timedelta(days=log_keep_days)),)).rowcount
+        return n, m
 
-    # --- notifications ------------------------------------------------------------
+    # --- logs ---------------------------------------------------------------------------
 
-    def unannounced(self, channel, max_priority):
-        allowed = PRIORITIES[: rank(max_priority) + 1]
+    def add_log(self, site, text, now=None):
+        data = text.encode("utf-8", "replace")
+        log_id = uuid.uuid4().hex
         with self.lock:
-            return [dict(r) for r in self.db.execute(
-                f"SELECT * FROM items WHERE channel=? AND status='open' AND announced IS NULL"
-                f" AND priority IN ({','.join('?' * len(allowed))}) ORDER BY priority, first_seen",
-                (channel, *allowed))]
+            self.db.execute("INSERT INTO logs (id, site, created, size, body) VALUES (?,?,?,?,?)",
+                            (log_id, site, iso(now or utcnow()), len(data), gzip.compress(data)))
+        return log_id
 
-    def resolved_unannounced(self, channel):
+    def log(self, log_id):
         with self.lock:
-            return [dict(r) for r in self.db.execute(
-                "SELECT * FROM items WHERE channel=? AND status='done' AND announced IS NOT NULL"
-                " AND announced_closed IS NULL ORDER BY closed", (channel,))]
+            r = self.db.execute("SELECT site, created, size, body FROM logs WHERE id=?", (log_id,)).fetchone()
+        if not r:
+            return None
+        return {"site": r["site"], "created": r["created"], "size": r["size"],
+                "text": gzip.decompress(r["body"]).decode("utf-8", "replace")}
 
-    def mark(self, ids, column, now=None):
-        if column not in ("announced", "announced_closed"):
-            raise ValueError(column)
-        t = iso(now or utcnow())
+    # --- mirror objects -----------------------------------------------------------------
+
+    def object(self, key):
         with self.lock:
-            self.db.executemany(f"UPDATE items SET {column}=? WHERE id=?", [(t, i) for i in ids])
-
-    # --- runs ------------------------------------------------------------------------
-
-    def record_run(self, site, unit, host, result, exit_status, started, finished):
-        ok = result == "success"
-        with self.lock:
-            self.db.execute(
-                "INSERT INTO runs (site, unit, host, result, exit_status, started, finished, last_success, runs,"
-                " failures) VALUES (?,?,?,?,?,?,?,?,1,?)"
-                " ON CONFLICT (site, unit) DO UPDATE SET host=excluded.host, result=excluded.result,"
-                " exit_status=excluded.exit_status, started=excluded.started, finished=excluded.finished,"
-                " last_success=COALESCE(excluded.last_success, runs.last_success), runs=runs.runs+1,"
-                " failures=runs.failures+excluded.failures",
-                (site, unit, host, result, exit_status, started, finished, finished if ok else None, 0 if ok else 1))
-
-    def runs(self, site=None):
-        q, args = "SELECT * FROM runs", []
-        if site:
-            q += " WHERE site=?"
-            args.append(site)
-        with self.lock:
-            return [dict(r) for r in self.db.execute(q + " ORDER BY site, unit", args)]
-
-    def run(self, site, unit):
-        with self.lock:
-            r = self.db.execute("SELECT * FROM runs WHERE site=? AND unit=?", (site, unit)).fetchone()
+            r = self.db.execute("SELECT * FROM objects WHERE key=?", (key,)).fetchone()
         return dict(r) if r else None
 
-    # --- meta --------------------------------------------------------------------------
+    def put_object(self, key, **fields):
+        cols = ["key"] + [f for f in OBJECT_FIELDS if f in fields]
+        vals = [key] + [fields[f] for f in cols[1:]]
+        updates = ", ".join(f"{c}=excluded.{c}" for c in cols[1:])
+        with self.lock:
+            self.db.execute(f"INSERT INTO objects ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+                            f" ON CONFLICT (key) DO UPDATE SET {updates}", vals)
+
+    def update_object(self, key, **fields):
+        cols = [f for f in OBJECT_FIELDS if f in fields]
+        with self.lock:
+            self.db.execute(f"UPDATE objects SET {', '.join(f'{c}=?' for c in cols)} WHERE key=?",
+                            [fields[c] for c in cols] + [key])
+
+    def touch_object(self, key, now=None):
+        with self.lock:
+            self.db.execute("UPDATE objects SET last_used=? WHERE key=?", (iso(now or utcnow()), key))
+
+    def objects(self, source=None, since=None):
+        q, args = "SELECT * FROM objects WHERE 1=1", []
+        if source is not None:
+            q += " AND source=?"
+            args.append(source)
+        if since:
+            q += " AND fetched_at>=?"
+            args.append(iso(since))
+        with self.lock:
+            return [dict(r) for r in self.db.execute(q + " ORDER BY key", args)]
+
+    def stale_lookups(self, fetched_before, used_since, limit):
+        """Objects fetched on demand that someone still asks for and that are due to be fetched again."""
+        with self.lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT * FROM objects WHERE source='' AND fetched_at<? AND last_used>=? ORDER BY fetched_at LIMIT ?",
+                (iso(fetched_before), iso(used_since), limit))]
+
+    def drop_unused(self, used_before):
+        with self.lock:
+            rows = self.db.execute("SELECT key, sha256 FROM objects WHERE source='' AND last_used<?",
+                                   (iso(used_before),)).fetchall()
+            self.db.execute("DELETE FROM objects WHERE source='' AND last_used<?", (iso(used_before),))
+        return [dict(r) for r in rows]
+
+    def used_hashes(self):
+        with self.lock:
+            return {r["sha256"] for r in self.db.execute("SELECT DISTINCT sha256 FROM objects WHERE sha256!=''")}
+
+    def object_stats(self):
+        with self.lock:
+            rows = self.db.execute("SELECT source, count(*) n, coalesce(sum(size),0) bytes FROM objects"
+                                   " GROUP BY source").fetchall()
+        return {r["source"]: {"objects": r["n"], "bytes": r["bytes"]} for r in rows}
+
+    # --- prefetch queue -----------------------------------------------------------------
+
+    def enqueue(self, urls, source, now=None):
+        t = iso(now or utcnow())
+        with self.lock:
+            self.db.executemany("INSERT OR IGNORE INTO queue (url, source, added) VALUES (?,?,?)",
+                                [(u, source, t) for u in urls])
+
+    def queued(self, limit):
+        with self.lock:
+            return [dict(r) for r in self.db.execute("SELECT * FROM queue ORDER BY added, url LIMIT ?", (limit,))]
+
+    def dequeue(self, url):
+        with self.lock:
+            self.db.execute("DELETE FROM queue WHERE url=?", (url,))
+
+    def queue_length(self):
+        with self.lock:
+            return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
+
+    # --- EPSS -----------------------------------------------------------------------------
+
+    def replace_epss(self, rows, date):
+        """rows: iterable of (cve, epss, percentile); replaces the whole table in one transaction."""
+        with self.lock:
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute("DELETE FROM epss")
+                batch = []
+                n = 0
+                for row in rows:
+                    batch.append(row)
+                    if len(batch) >= 5000:
+                        self.db.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", batch)
+                        n += len(batch)
+                        batch = []
+                if batch:
+                    self.db.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", batch)
+                    n += len(batch)
+                self.db.execute("INSERT INTO meta (k, v) VALUES ('epss:date', ?) ON CONFLICT (k) DO UPDATE"
+                                " SET v=excluded.v", (date,))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return n
+
+    def epss(self, cves):
+        if not cves:
+            return []
+        with self.lock:
+            return [dict(r) for r in self.db.execute(
+                f"SELECT * FROM epss WHERE cve IN ({','.join('?' * len(cves))}) ORDER BY cve", list(cves))]
+
+    def epss_count(self):
+        with self.lock:
+            return self.db.execute("SELECT count(*) FROM epss").fetchone()[0]
+
+    # --- meta -----------------------------------------------------------------------------
 
     def get_meta(self, k, default=None):
         with self.lock:
@@ -274,8 +271,14 @@ class Store:
             self.db.execute("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v=excluded.v",
                             (k, v))
 
+    def meta_prefix(self, prefix):
+        with self.lock:
+            return {r["k"][len(prefix):]: r["v"] for r in self.db.execute(
+                "SELECT k, v FROM meta WHERE k LIKE ? ORDER BY k", (prefix.replace("%", "") + "%",))}
+
     def backup(self, path):
-        """A consistent copy of the database (safe while the service runs)."""
+        """A consistent copy of the database (safe while the service runs). The mirror's object files are not
+        in it: they can be fetched again, or carried with `feedhub bundle export`."""
         with self.lock:
             dest = sqlite3.connect(path)
             try:
