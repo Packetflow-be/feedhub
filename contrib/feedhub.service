@@ -1,0 +1,21 @@
+[Unit]
+Description=feedhub: operational to-do feeds
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=feedhub
+Group=feedhub
+EnvironmentFile=-/etc/feedhub/feedhub.env
+ExecStart=/opt/feedhub/bin/feedhub --config /etc/feedhub/config.yml serve --host 0.0.0.0 --port 8080 --proxy-headers
+Restart=on-failure
+RestartSec=5
+StateDirectory=feedhub
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/feedhub
+
+[Install]
+WantedBy=multi-user.target

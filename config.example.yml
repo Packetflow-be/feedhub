@@ -1,0 +1,39 @@
+# feedhub configuration. Secrets never go here: tokens as their sha256 (feedhub hash-token), webhooks and the
+# NetBox token by the name of an environment variable (systemd EnvironmentFile). Quote the sha256 values: YAML
+# reads an all-digit hash as a number.
+database: /var/lib/feedhub/feedhub.db
+base_url: https://feed.internal.example.com
+timezone: Europe/Brussels
+tick: 60
+
+channels:
+  advisories:
+    title: Advisories
+    retention_days: 30      # done items stay in the feeds this long
+    keep_days: 365          # and in the database this long
+    teams: {webhook_env: FEEDHUB_TEAMS_ADVISORIES, immediate: p1, digest: p2, digest_at: "07:00"}
+  patching:
+    title: Patching
+  runs:
+    title: Automation runs
+    teams: {webhook_env: FEEDHUB_TEAMS_RUNS, immediate: p2, resolved: true}
+
+tokens:
+  - {name: admin, sha256: "0000000000000000000000000000000000000000000000000000000000000000", read: ["*"]}
+  - {name: netbox, sha256: "1111111111111111111111111111111111111111111111111111111111111111", read: [advisories, patching]}
+  - {name: patch, sha256: "2222222222222222222222222222222222222222222222222222222222222222", write: [patching]}
+  - {name: runs, sha256: "3333333333333333333333333333333333333333333333333333333333333333", write: [runs]}
+
+runs:
+  channel: runs
+  expected:                 # a unit that stops reporting opens <unit>/missed after 1.5 x every
+    - {site: site1, unit: patch-site1.service, every: 1d}
+    - {site: site1, unit: zabbix-status.service, every: 15m}
+
+collectors:
+  patchmap:                 # netbox-patchmap: open advisory matches → channel
+    url: https://netbox.example.com
+    token_env: FEEDHUB_NETBOX_TOKEN   # read-only, the patchmap endpoints are enough
+    site: site1
+    channel: advisories
+    every: 15m
