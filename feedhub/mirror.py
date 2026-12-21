@@ -79,12 +79,29 @@ def origin_url(host, path, query=""):
     return f"https://{host}/{path.lstrip('/')}" + (f"?{query}" if query else "")
 
 
-def default_opener(url, headers, timeout, verify_tls=True):
-    """(status, headers (lowercase), body file) for a GET; HTTP errors are a status, not an exception."""
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to https URLs on allowed hosts (EPSS redirects to a dated file on the same host)."""
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        p = urllib.parse.urlsplit(newurl)
+        if self.allowed is not None and (p.scheme != "https" or (p.hostname or "").lower() not in self.allowed):
+            raise urllib.error.HTTPError(newurl, 502, f"redirect to a host that is not allowed: {p.hostname}",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def default_opener(url, headers, timeout, verify_tls=True, allowed=None):
+    """(status, headers (lowercase), body file) for a GET; HTTP errors are a status, not an exception. With
+    `allowed`, redirects leave those hosts only as an error."""
     req = urllib.request.Request(url, headers=headers)
-    ctx = None if verify_tls else ssl._create_unverified_context()
+    handlers = [_Redirects(allowed)]
+    if not verify_tls:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
     try:
-        r = urllib.request.urlopen(req, timeout=timeout, context=ctx)  # noqa: S310 (allowed hosts only)
+        r = urllib.request.build_opener(*handlers).open(req, timeout=timeout)  # noqa: S310 (allowed hosts only)
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, io.BytesIO(e.read() or b"")
     h = {k.lower(): v for k, v in r.headers.items()}
@@ -115,8 +132,12 @@ class Mirror:
         self.cfg = cfg
         self.m = cfg.mirror
         self.store = store
-        self.opener = opener or default_opener
         self.hosts = self.m.hosts()
+        if opener is None:
+            def opener(url, headers, timeout, verify_tls=True):
+                # Through an upstream feedhub: its own host is fine; from the origins: allowed hosts only
+                return default_opener(url, headers, timeout, verify_tls, None if self.m.upstream else self.hosts)
+        self.opener = opener
         self.source_urls = {}
         for s in self.m.sources:
             host, path, query = split_url(s.url)

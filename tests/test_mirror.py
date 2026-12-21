@@ -158,3 +158,27 @@ def test_body_streamed_not_kept_in_memory(cfg, store):
     m = Mirror(cfg, store, Upstream({"https://api.osv.dev/v1/vulns/BIG": (200, {}, big)}))
     obj, _ = m.get("api.osv.dev", "v1/vulns/BIG", now=NOW)
     assert obj["size"] == len(big) and len(open(m.path(obj["sha256"]), "rb").read()) < 100_000
+
+
+def test_redirects_stay_on_allowed_hosts():
+    import http.server
+    import threading
+
+    from feedhub.mirror import default_opener
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/x" if self.path == "/out" else "/ok")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, _, _ = default_opener(f"http://127.0.0.1:{srv.server_port}/out", {}, 5, True, {"127.0.0.1"})
+        assert status == 502
+    finally:
+        srv.shutdown()
