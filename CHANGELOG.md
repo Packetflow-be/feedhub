@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2 (2026-12-22)
+
+Fetching no longer leaks memory: one HTTP client is shared by every fetch. 0.2.0 and 0.2.1 built one per document,
+about 0.65 MB each that never came back; the 12-hourly refresh of ~4,400 documents ran a 1 GB host out of memory.
+
 ## 0.2.1 (2026-12-21)
 
 - **CVE records:** the mirror relays `cveawg.mitre.org/api/cve/CVE-…` (that path only), fetched on demand and kept

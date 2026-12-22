@@ -18,6 +18,7 @@ metadata is in SQLite. ``X-Feedhub-Fetched-At`` says when the origin was read (t
 import contextlib
 import csv
 import datetime
+import functools
 import gzip
 import hashlib
 import io
@@ -97,15 +98,23 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+@functools.lru_cache(maxsize=8)
+def _opener(verify_tls, allowed):
+    """One opener per setting, shared by every fetch. A new one per fetch loads the CA store each time and does not
+    give the memory back (~0.65 MB each): refreshing a few thousand documents ran a 1 GB host out of memory."""
+    handlers = [_Redirects(allowed)]
+    if not verify_tls:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    return urllib.request.build_opener(*handlers)
+
+
 def default_opener(url, headers, timeout, verify_tls=True, allowed=None):
     """(status, headers (lowercase), body file) for a GET; HTTP errors are a status, not an exception. With
     `allowed`, redirects leave those hosts only as an error."""
     req = urllib.request.Request(url, headers=headers)
-    handlers = [_Redirects(allowed)]
-    if not verify_tls:
-        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
     try:
-        r = urllib.request.build_opener(*handlers).open(req, timeout=timeout)  # noqa: S310 (allowed hosts only)
+        r = _opener(verify_tls, None if allowed is None else frozenset(allowed)) \
+            .open(req, timeout=timeout)  # noqa: S310 (allowed hosts only)
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, io.BytesIO(e.read() or b"")
     h = {k.lower(): v for k, v in r.headers.items()}
