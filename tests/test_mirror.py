@@ -199,3 +199,30 @@ def test_cve_records_one_at_a_time_and_nothing_else(cfg, store):
         with pytest.raises(NotAllowed):
             m.get("cveawg.mitre.org", path, now=NOW)
     assert len(net.calls) == 2
+
+
+def test_fetches_share_one_client(monkeypatch):
+    """A client per fetch leaked its CA store: thousands of refreshes ran the host out of memory."""
+    import io
+    import urllib.request
+
+    from feedhub import mirror
+
+    built = []
+
+    class Fake:
+        def open(self, req, timeout):
+            r = io.BytesIO(b"{}")
+            r.status, r.headers = 200, {}
+            return r
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *h: built.append(h) or Fake())
+    mirror._opener.cache_clear()
+    try:
+        for i in range(50):
+            assert mirror.default_opener(f"https://a.example/{i}", {}, 5, True, {"a.example", "b.example"})[0] == 200
+        assert len(built) == 1
+        mirror.default_opener("https://a.example/x", {}, 5, False, {"a.example"})
+        assert len(built) == 2  # another setting: another client
+    finally:
+        mirror._opener.cache_clear()
